@@ -399,6 +399,12 @@ rules:
 - id: baremetrics__keypat
   pattern: (?i:baremetrics)(?:.|[\n\r]){0,40}?\b((?:sk|lk)_[a-zA-Z0-9]{18,25})\b
   capture_index: 1
+- id: baseten_v1__keypat
+  pattern: (?i:baseten)(?:.|[\n\r]){0,40}?\b([A-Za-z0-9]{8}\.[A-Za-z0-9]{32})\b
+  capture_index: 1
+- id: baseten_v2__keypat
+  pattern: \b(b10_[A-Za-z0-9]{8}\.[A-Za-z0-9]{32})\b
+  capture_index: 1
 - id: beamer__keypat
   pattern: (?i:beamer)(?:.|[\n\r]){0,40}?\b([a-zA-Z0-9_+/]{45}=)
   capture_index: 1
@@ -1356,6 +1362,9 @@ rules:
 - id: getsandbox__idpat
   pattern: (?i:getsandbox)(?:.|[\n\r]){0,40}?\b([a-z0-9-]{15,30})\b
   capture_index: 1
+- id: gitbook__apitokenpat
+  pattern: \b(gb_api_[A-Za-z0-9]{40})\b
+  capture_index: 1
 - id: github_v2__keypat
   pattern: \b((?:ghp|gho|ghu|ghs|ghr|github_pat)_[a-zA-Z0-9_]{36,255})\b
   capture_index: 1
@@ -2156,7 +2165,7 @@ rules:
 - id: okta__oauthclientidpat
   pattern: \b0oa[a-zA-Z0-9]{17}\b
 - id: okta__oauthclientsecretpat
-  pattern: (?i:client_secret|clientsecret|client-secret)(?:.|[\n\r]){0,40}?(?:^|[^a-zA-Z0-9_-])([a-zA-Z0-9_-]{40,64})(?:[^a-zA-Z0-9_-]|$)
+  pattern: (?i:client_secret|clientsecret|client-secret|okta[._-]password)(?:.|[\n\r]){0,40}?(?:^|[^a-zA-Z0-9_-])([a-zA-Z0-9_-]{40,64})(?:[^a-zA-Z0-9_-]|$)
   capture_index: 1
 - id: omnisend__keypat
   pattern: (?i:omnisend)(?:.|[\n\r]){0,40}?\b([a-z0-9A-Z-]{75})\b
@@ -2668,7 +2677,7 @@ rules:
   pattern: (?i:saucelabs)(?:.|[\n\r]){0,40}?\b([a-z0-9]{8}\-[a-z0-9]{4}\-[a-z0-9]{4}\-[a-z0-9]{4}\-[a-z0-9]{12})\b
   capture_index: 1
 - id: saucelabs__baseurlpat
-  pattern: \b(api\.(?:us|eu)-(?:west|east|central)-[0-9].saucelabs\.com)\b
+  pattern: \b(api\.(?:us|eu)-(?:west|east|central)-[0-9]\.saucelabs\.com)\b
   capture_index: 1
 - id: scalewaykey__keypat
   pattern: (?i:scaleway)(?:.|[\n\r]){0,40}?\b([0-9a-z]{8}-[a-z0-9]{4}-[a-z0-9]{4}-[0-9a-z]{4}-[0-9a-z]{12})\b

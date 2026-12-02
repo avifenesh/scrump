@@ -784,7 +784,7 @@ mod custom {
             static R: OnceLock<Regex> = OnceLock::new();
             R.get_or_init(|| {
                 Regex::new(
-                    r"(?i:client_secret|clientsecret|client-secret)(?:.|[\n\r]){0,40}?(?:^|[^a-zA-Z0-9_-])([a-zA-Z0-9_-]{40,64})(?:[^a-zA-Z0-9_-]|$)",
+                    r"(?i:client_secret|clientsecret|client-secret|okta[._-]password)(?:.|[\n\r]){0,40}?(?:^|[^a-zA-Z0-9_-])([a-zA-Z0-9_-]{40,64})(?:[^a-zA-Z0-9_-]|$)",
                 )
                 .expect("okta client secret regex")
             })

@@ -446,7 +446,21 @@ fn read_value(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option
             *i = j;
             return resolve_call(id, &args);
         }
-        return vars.get(id).cloned();
+        let value = vars.get(id)?;
+        // Go slices strings by byte index. Upstream negative controls shorten
+        // their synthetic input with token[:len(token)-N].
+        if b.get(j..j + 2) == Some(b"[:") {
+            let end = b[j + 2..].iter().position(|&c| c == b']')? + j + 2;
+            let bound = std::str::from_utf8(&b[j + 2..end]).ok()?.replace(' ', "");
+            let size = if let Some(drop) = bound.strip_prefix(&format!("len({id})-")) {
+                value.len().checked_sub(drop.parse::<usize>().ok()?)?
+            } else {
+                bound.parse::<usize>().ok()?
+            };
+            *i = end + 1;
+            return value.get(..size).map(str::to_string);
+        }
+        return Some(value.clone());
     }
     None
 }
@@ -576,6 +590,39 @@ fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option<
     if b[*i..].starts_with(b"nil") {
         *i += 3;
         return None;
+    }
+    // Go test tables also express an unordered set as map[string]struct{}.
+    // Its first pair of braces belongs to the value type; the next holds the keys.
+    if b[*i..].starts_with(b"map[string]struct{}") {
+        *i = skip_ws_and_comments(b, *i + b"map[string]struct{}".len());
+        if b.get(*i) != Some(&b'{') {
+            return None;
+        }
+        let end = match_brace(b, *i)?;
+        let mut j = *i + 1;
+        let mut keys = Vec::new();
+        while j < end {
+            j = skip_ws_and_comments(b, j);
+            if j >= end {
+                break;
+            }
+            let key = read_value(b, &mut j, vars)?;
+            j = skip_ws_and_comments(b, j);
+            if b.get(j) != Some(&b':') {
+                return None;
+            }
+            j = skip_ws_and_comments(b, j + 1);
+            if b.get(j) != Some(&b'{') {
+                return None;
+            }
+            j = skip_ws_and_comments(b, match_brace(b, j)? + 1);
+            keys.push(key);
+            if b.get(j) == Some(&b',') {
+                j += 1
+            }
+        }
+        *i = end + 1;
+        return Some(keys);
     }
     // Sometimes want is a bare identifier referencing []string variable.
     if is_ident_byte(b[*i]) {
