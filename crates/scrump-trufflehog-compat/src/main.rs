@@ -71,8 +71,8 @@ enum Want {
     /// `nil`, an empty list, or no `want` field: no match expected.
     Nothing,
     Matches(Vec<String>),
-    /// Matches are expected, but the parser cannot resolve them. Scoring such
-    /// a case as [`Want::Nothing`] would pass it whenever scrump misses.
+    /// The parser cannot resolve the input or the expected matches. Scoring
+    /// such a case would judge scrump on a text upstream never tests.
     Unreadable,
 }
 
@@ -386,6 +386,7 @@ fn parse_case(entry: &str, provider: &str, vars: &HashMap<String, String>) -> Op
     let mut input = String::new();
     let mut want = Want::Nothing;
     let mut have_want = false;
+    let mut cut_input = false;
 
     let mut i = 0;
     while i < bytes.len() {
@@ -413,10 +414,12 @@ fn parse_case(entry: &str, provider: &str, vars: &HashMap<String, String>) -> Op
 
         match field {
             "name" => {
-                name = read_concat_expr(bytes, &mut i, vars);
+                (name, _) = read_concat_expr(bytes, &mut i, vars);
             }
             "input" => {
-                input = read_concat_expr(bytes, &mut i, vars);
+                let complete;
+                (input, complete) = read_concat_expr(bytes, &mut i, vars);
+                cut_input = !complete;
             }
             _ if WANT_FIELDS.contains(&field) => {
                 have_want = true;
@@ -432,7 +435,9 @@ fn parse_case(entry: &str, provider: &str, vars: &HashMap<String, String>) -> Op
         }
     }
 
-    if !have_want && input.is_empty() {
+    if cut_input {
+        want = Want::Unreadable;
+    } else if !have_want && input.is_empty() {
         return None;
     }
     Some(Case {
@@ -443,9 +448,11 @@ fn parse_case(entry: &str, provider: &str, vars: &HashMap<String, String>) -> Op
     })
 }
 
-/// Read one or more values joined by `+` (Go string concatenation). Returns
-/// the concatenated result. Stops at `,`, `}`, or end of bytes.
-fn read_concat_expr(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> String {
+/// Read one or more values joined by `+` (Go string concatenation), up to `,`,
+/// `}`, or end of bytes. Returns the concatenated result, and whether every
+/// value was resolved. The cursor ends past the whole expression either way,
+/// so the field after it is still read.
+fn read_concat_expr(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> (String, bool) {
     let mut out = String::new();
     loop {
         *i = skip_ws_and_comments(b, *i);
@@ -456,9 +463,9 @@ fn read_concat_expr(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> 
         if let Some(v) = read_value(b, i, vars) {
             out.push_str(&v);
         } else {
-            // Unresolvable token — stop here.
             *i = before;
-            break;
+            skip_value(b, i);
+            return (out, false);
         }
         *i = skip_ws_and_comments(b, *i);
         if *i < b.len() && b[*i] == b'+' {
@@ -467,7 +474,10 @@ fn read_concat_expr(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> 
         }
         break;
     }
-    out
+    // Anything left before the comma is an operator this reader does not know.
+    let end = *i;
+    skip_value(b, i);
+    (out, *i == end)
 }
 
 /// Read a string literal, a raw string, an identifier (resolved via `vars`),
@@ -491,7 +501,7 @@ fn read_value(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option
         let mut j = skip_ws_and_comments(b, *i);
         if j < b.len() && b[j] == b'(' {
             j += 1;
-            let args = read_call_args(b, &mut j, vars);
+            let args = read_call_args(b, &mut j, vars)?;
             *i = j;
             return resolve_call(id, &args);
         }
@@ -514,21 +524,16 @@ fn read_value(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option
     None
 }
 
-fn read_call_args(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Vec<String> {
+/// The resolved arguments of a call, or `None` when one of them is unknown: a
+/// format string with a missing argument would leave a hole in the input.
+fn read_call_args(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option<Vec<String>> {
     let mut args = Vec::new();
     loop {
         *i = skip_ws_and_comments(b, *i);
         if *i >= b.len() || b[*i] == b')' {
             break;
         }
-        if let Some(v) = read_value(b, i, vars) {
-            args.push(v);
-        } else {
-            // Skip the unrecognised arg up to the next comma / closing paren.
-            while *i < b.len() && b[*i] != b',' && b[*i] != b')' {
-                *i += 1;
-            }
-        }
+        args.push(read_value(b, i, vars)?);
         *i = skip_ws_and_comments(b, *i);
         if *i < b.len() && b[*i] == b',' {
             *i += 1;
@@ -537,7 +542,7 @@ fn read_call_args(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Ve
     if *i < b.len() && b[*i] == b')' {
         *i += 1;
     }
-    args
+    Some(args)
 }
 
 fn resolve_call(name: &str, args: &[String]) -> Option<String> {
@@ -662,7 +667,7 @@ fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Want {
         };
     }
     // `[]detectors.Result{{Raw: []byte(x), ...}}`: the matches are the Raw and
-    // RawV2 values. The other fields repeat them or describe them.
+    // RawV2 values, and the "secret" of SecretParts, which Raw can leave out.
     if b[*i..].starts_with(b"[]detectors.Result") {
         while *i < b.len() && b[*i] != b'{' {
             *i += 1;
@@ -673,11 +678,15 @@ fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Want {
         let inner = std::str::from_utf8(&b[*i + 1..end]).unwrap_or("");
         *i = end + 1;
         let mut out = Vec::new();
-        for field in ["Raw:", "RawV2:"] {
+        for (field, open) in [
+            ("Raw:", "[]byte("),
+            ("RawV2:", "[]byte("),
+            ("\"secret\":", ""),
+        ] {
             for (at, _) in inner.match_indices(field) {
                 let value = inner[at + field.len()..].trim_start();
                 let read = value
-                    .strip_prefix("[]byte(")
+                    .strip_prefix(open)
                     .and_then(|expr| read_value(expr.as_bytes(), &mut 0, vars));
                 let Some(read) = read else {
                     return Want::Unreadable;
@@ -1199,6 +1208,32 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn a_cut_input_is_not_scored() {
+        let vars = HashMap::from([("key".to_string(), "KEY_1".to_string())]);
+        for input in [
+            "token",
+            "\"k=\" + token",
+            "strings.Repeat(key, 2)",
+            "fmt.Sprintf(\"%s %s\", key, token)",
+        ] {
+            let src = format!("name: \"n\", input: {input}, want: []string{{key}}");
+            let case = parse_case(&src, "p", &vars).expect(input);
+            assert_eq!(case.want, Want::Unreadable, "{input}");
+        }
+        // An unknown name does not hide the fields after it.
+        let case = parse_case("name: label, input: key, want: []string{key}", "p", &vars).unwrap();
+        assert_eq!(case.input, "KEY_1");
+        assert_eq!(case.want, Want::Matches(vec!["KEY_1".into()]));
+        let case = parse_case(
+            r#"input: key, want: []detectors.Result{{Raw: []byte(key), SecretParts: map[string]string{"secret": key}}}"#,
+            "p",
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(case.want, Want::Matches(vec!["KEY_1".into(); 2]));
     }
 
     #[test]

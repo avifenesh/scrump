@@ -147,13 +147,13 @@ jobs:
           # unanchored cloudflareapitoken_v2 account-id hex rule, and the
           # remaining bare-hostname/URL detectors under the
           # identifiers-not-secrets policy; ldap__uripat stays active since
-          # ldap:// URIs can embed bind credentials) → 82 (2026-12: the
+          # ldap:// URIs can embed bind credentials) → 80 (2026-12: the
           # harness reads const values, picks the pattern table when a test
-          # file has several, and no longer scores a case whose expected
-          # matches it cannot read as a negative one; upstream added
+          # file has several, and skips a case whose input or expected
+          # matches it cannot read, instead of scoring it; upstream added
           # checksummed key formats whose mismatch cases match the bare
           # regex).
-          SCRUMP_TH_MAX_FAILURES: "82"
+          SCRUMP_TH_MAX_FAILURES: "80"
         run: cargo run --release -p scrump-trufflehog-compat --bin trufflehog-compat
 
       - name: integration-test inventory

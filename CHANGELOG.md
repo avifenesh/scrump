@@ -11,10 +11,10 @@ follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 - TruffleHog compat: the harness reads `const` values, takes the pattern
   table when a test file has other tables before it, and reads the matches
   of `[]detectors.Result`, `map[string]string` and `expectedPairs` tables.
-  A case whose expected matches it cannot read is skipped and counted, not
-  scored as a negative case. The December 2026 upstream corpus had pushed it
-  to 115 failures through cases it misread. It now stands at 82 over the same
-  corpus, and that is the new floor.
+  A case whose input or expected matches it cannot read is skipped and
+  counted, not scored. The December 2026 upstream corpus had pushed it to 115
+  failures through cases it misread. It now stands at 80 over the same corpus,
+  and that is the new floor.
 - TruffleHog compat: upstream corpus drift (November 2026) added the
   `serval` detector, whose `svl_secret_(pk|wk|mk)_` secret carries a
   CRC32 checksum TruffleHog verifies after the regex match. The port's
@@ -27,6 +27,12 @@ follow [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
   address out of `sonar.host.url=...` config lines — a URL, not a
   credential — so it is quarantined too (`sonarqube__keypat` stays
   active). `fn_marquee` gains a regression for both.
+
+### Security
+
+- `serde_json` 1.0.157, from 1.0.154: fixes a stack overflow when parsing
+  untrusted input (RUSTSEC-2026-0650), and RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0659.
 
 ## [0.2.1] - 2026-11-05
 
