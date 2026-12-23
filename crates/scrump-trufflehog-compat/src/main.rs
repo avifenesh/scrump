@@ -62,24 +62,37 @@ struct Case {
     provider: String,
     name: String,
     input: String,
-    /// `None` == `want: nil` (no matches expected).
-    want: Option<Vec<String>>,
+    want: Want,
+}
+
+/// What a case expects of its input.
+#[derive(Debug, Clone, PartialEq)]
+enum Want {
+    /// `nil`, an empty list, or no `want` field: no match expected.
+    Nothing,
+    Matches(Vec<String>),
+    /// Matches are expected, but the parser cannot resolve them. Scoring such
+    /// a case as [`Want::Nothing`] would pass it whenever scrump misses.
+    Unreadable,
+}
+
+impl Want {
+    /// `listed` tells whether the source lists any match at all.
+    fn from_list(matches: Vec<String>, listed: bool) -> Self {
+        match (matches.is_empty(), listed) {
+            (false, _) => Want::Matches(matches),
+            (true, true) => Want::Unreadable,
+            (true, false) => Want::Nothing,
+        }
+    }
 }
 
 fn parse_provider(src: &str, provider: &str) -> Vec<Case> {
     let vars = extract_vars(src);
 
-    // Locate the `tests := []struct {` block. We accept variations on
-    // whitespace and on whether the struct field types are inlined.
-    let Some(start) = src.find("tests := []struct") else {
+    let Some(cursor_start) = find_pattern_table(src) else {
         return Vec::new();
     };
-    let after_struct = &src[start..];
-    // Find `}{` which separates the struct decl from the slice literal.
-    let Some(open_idx) = after_struct.find("}{") else {
-        return Vec::new();
-    };
-    let cursor_start = start + open_idx + 2;
     let bytes = src.as_bytes();
     let mut cursor = cursor_start;
     let mut out = Vec::new();
@@ -110,8 +123,41 @@ fn parse_provider(src: &str, provider: &str) -> Vec<Case> {
     out
 }
 
+/// Fields of a pattern table that list the matches expected in its `input`.
+const WANT_FIELDS: &[&str] = &["want", "expectedPairs"];
+
+/// Offset just past the `}{` that opens the detector's pattern table: the
+/// first `tests := []struct {` with an `input` and a list, set or map of
+/// expected matches. A file can carry other tables before it (redaction,
+/// verification, metadata), whose cases say nothing about detection.
+fn find_pattern_table(src: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(found) = src[from..].find("tests := []struct") {
+        let start = from + found;
+        // `}{` separates the struct decl from the slice literal.
+        let open = start + src[start..].find("}{")?;
+        let mut has_input = false;
+        let mut has_want = false;
+        for line in src[start..open].lines() {
+            let Some((field, ty)) = line.trim().split_once(char::is_whitespace) else {
+                continue;
+            };
+            let ty = ty.trim_start();
+            has_input |= field == "input";
+            has_want |= WANT_FIELDS.contains(&field)
+                && (ty.starts_with("[]") || ty.starts_with("map[string]"));
+        }
+        if has_input && has_want {
+            return Some(open + 2);
+        }
+        from = open + 2;
+    }
+    None
+}
+
 /// Extract top-level `var name = "..."`, `var name = ` ``...`` `, and `var (
-/// name = "..." )` declarations as a name → resolved-string map.
+/// name = "..." )` declarations, and the same forms of `const`, as a name →
+/// resolved-string map.
 ///
 /// Best-effort: we only honour assignments whose RHS is a single string or
 /// raw string literal. Concatenations, function calls, and other identifiers
@@ -125,9 +171,12 @@ fn extract_vars(src: &str) -> HashMap<String, String> {
         if i >= bytes.len() {
             break;
         }
-        // Match top-level `var` keyword at line start.
-        if (i == 0 || bytes[i - 1] == b'\n') && bytes[i..].starts_with(b"var") {
-            let after = i + 3;
+        // Match a top-level `var` or `const` keyword at line start.
+        let keyword = [&b"var"[..], b"const"]
+            .into_iter()
+            .find(|k| bytes[i..].starts_with(k));
+        if let Some(keyword) = keyword.filter(|_| i == 0 || bytes[i - 1] == b'\n') {
+            let after = i + keyword.len();
             if after < bytes.len()
                 && (bytes[after] == b' ' || bytes[after] == b'\t' || bytes[after] == b'(')
             {
@@ -335,7 +384,7 @@ fn parse_case(entry: &str, provider: &str, vars: &HashMap<String, String>) -> Op
     let bytes = entry.as_bytes();
     let mut name = String::new();
     let mut input = String::new();
-    let mut want: Option<Vec<String>> = Some(Vec::new());
+    let mut want = Want::Nothing;
     let mut have_want = false;
 
     let mut i = 0;
@@ -369,7 +418,7 @@ fn parse_case(entry: &str, provider: &str, vars: &HashMap<String, String>) -> Op
             "input" => {
                 input = read_concat_expr(bytes, &mut i, vars);
             }
-            "want" => {
+            _ if WANT_FIELDS.contains(&field) => {
                 have_want = true;
                 want = read_want(bytes, &mut i, vars);
             }
@@ -584,45 +633,59 @@ fn read_string(b: &[u8], i: &mut usize) -> Option<String> {
     }
 }
 
-fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option<Vec<String>> {
+fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Want {
     *i = skip_ws_and_comments(b, *i);
     // Could be `nil` or `[]string{...}` or `nil,` etc.
     if b[*i..].starts_with(b"nil") {
         *i += 3;
-        return None;
+        return Want::Nothing;
     }
-    // Go test tables also express an unordered set as map[string]struct{}.
-    // Its first pair of braces belongs to the value type; the next holds the keys.
-    if b[*i..].starts_with(b"map[string]struct{}") {
-        *i = skip_ws_and_comments(b, *i + b"map[string]struct{}".len());
-        if b.get(*i) != Some(&b'{') {
-            return None;
-        }
-        let end = match_brace(b, *i)?;
-        let mut j = *i + 1;
-        let mut keys = Vec::new();
-        while j < end {
-            j = skip_ws_and_comments(b, j);
-            if j >= end {
-                break;
-            }
-            let key = read_value(b, &mut j, vars)?;
-            j = skip_ws_and_comments(b, j);
-            if b.get(j) != Some(&b':') {
-                return None;
-            }
-            j = skip_ws_and_comments(b, j + 1);
-            if b.get(j) != Some(&b'{') {
-                return None;
-            }
-            j = skip_ws_and_comments(b, match_brace(b, j)? + 1);
-            keys.push(key);
-            if b.get(j) == Some(&b',') {
-                j += 1
-            }
-        }
+    // Go test tables also express an unordered set as map[string]struct{}, or
+    // label each match as map[string]string. The keys are the matches. The first
+    // pair of braces of a struct{} map belongs to the value type.
+    let map_type = [&b"map[string]struct{}"[..], b"map[string]string"]
+        .into_iter()
+        .find(|ty| b[*i..].starts_with(ty));
+    if let Some(map_type) = map_type {
+        *i = skip_ws_and_comments(b, *i + map_type.len());
+        let Some(end) = (b.get(*i) == Some(&b'{'))
+            .then(|| match_brace(b, *i))
+            .flatten()
+        else {
+            return Want::Unreadable;
+        };
+        let keys = read_map_keys(&b[*i + 1..end], vars);
         *i = end + 1;
-        return Some(keys);
+        return match keys {
+            Some(keys) => Want::from_list(keys, false),
+            None => Want::Unreadable,
+        };
+    }
+    // `[]detectors.Result{{Raw: []byte(x), ...}}`: the matches are the Raw and
+    // RawV2 values. The other fields repeat them or describe them.
+    if b[*i..].starts_with(b"[]detectors.Result") {
+        while *i < b.len() && b[*i] != b'{' {
+            *i += 1;
+        }
+        let Some(end) = match_brace(b, *i) else {
+            return Want::Unreadable;
+        };
+        let inner = std::str::from_utf8(&b[*i + 1..end]).unwrap_or("");
+        *i = end + 1;
+        let mut out = Vec::new();
+        for field in ["Raw:", "RawV2:"] {
+            for (at, _) in inner.match_indices(field) {
+                let value = inner[at + field.len()..].trim_start();
+                let read = value
+                    .strip_prefix("[]byte(")
+                    .and_then(|expr| read_value(expr.as_bytes(), &mut 0, vars));
+                let Some(read) = read else {
+                    return Want::Unreadable;
+                };
+                out.push(read);
+            }
+        }
+        return Want::from_list(out, !inner.trim().is_empty());
     }
     // Sometimes want is a bare identifier referencing []string variable.
     if is_ident_byte(b[*i]) {
@@ -632,19 +695,22 @@ fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option<
         }
         let id = std::str::from_utf8(&b[start..*i]).unwrap_or("");
         if let Some(v) = vars.get(id) {
-            return Some(vec![v.clone()]);
+            return Want::Matches(vec![v.clone()]);
         }
+        return Want::Unreadable;
     }
     // []string{...}
     while *i < b.len() && b[*i] != b'{' {
         *i += 1;
     }
     if *i >= b.len() {
-        return Some(Vec::new());
+        return Want::Unreadable;
     }
     let open = *i;
-    let end = match_brace(b, open)?;
-    let inner = std::str::from_utf8(&b[open + 1..end]).ok()?;
+    let Some(end) = match_brace(b, open) else {
+        return Want::Unreadable;
+    };
+    let inner = std::str::from_utf8(&b[open + 1..end]).unwrap_or("");
     let mut out = Vec::new();
     let bi = inner.as_bytes();
     let mut j = 0;
@@ -670,9 +736,10 @@ fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option<
             if let Some(v) = read_value(bi, &mut j, vars) {
                 entry.push_str(&v);
             } else {
-                // Couldn't resolve — bail out of this entry.
-                j += 1;
-                break;
+                // One unknown match makes the list unknown: dropping it would
+                // pass the case when scrump misses exactly that one.
+                *i = end + 1;
+                return Want::Unreadable;
             }
             j = skip_ws_and_comments(bi, j);
             if j < bi.len() && bi[j] == b'+' {
@@ -689,7 +756,31 @@ fn read_want(b: &[u8], i: &mut usize, vars: &HashMap<String, String>) -> Option<
         }
     }
     *i = end + 1;
-    Some(out)
+    Want::from_list(out, skip_ws_and_comments(bi, 0) < bi.len())
+}
+
+/// The keys of the entries of a Go map literal, given what its braces hold.
+fn read_map_keys(b: &[u8], vars: &HashMap<String, String>) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    let mut j = skip_ws_and_comments(b, 0);
+    while j < b.len() {
+        keys.push(read_value(b, &mut j, vars)?);
+        j = skip_ws_and_comments(b, j);
+        if b.get(j) != Some(&b':') {
+            return None;
+        }
+        j = skip_ws_and_comments(b, j + 1);
+        if b.get(j) == Some(&b'{') {
+            j = match_brace(b, j)? + 1;
+        } else {
+            read_value(b, &mut j, vars)?;
+        }
+        j = skip_ws_and_comments(b, j);
+        if b.get(j) == Some(&b',') {
+            j = skip_ws_and_comments(b, j + 1);
+        }
+    }
+    Some(keys)
 }
 
 fn skip_value(b: &[u8], i: &mut usize) {
@@ -732,43 +823,7 @@ fn evaluate(case: &Case, eng: &Engine, spec: &ProviderSpec) -> Outcome {
     hits.retain(|h| spec.rule_ids.contains(&h.rule_id.as_str()));
 
     match &case.want {
-        Some(expected) if expected.is_empty() => {
-            // Some test files used `want: []string{}` (empty) — same as nil.
-            if hits.is_empty() {
-                Outcome {
-                    case: case.clone(),
-                    passed: true,
-                    detail: "no hits expected; got none".into(),
-                }
-            } else if spec.tolerate_false_positives {
-                Outcome {
-                    case: case.clone(),
-                    passed: true,
-                    detail: format!(
-                        "tolerated extra hits ({}): {}",
-                        hits.len(),
-                        hits.iter()
-                            .map(|h| h.rule_id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ),
-                }
-            } else {
-                Outcome {
-                    case: case.clone(),
-                    passed: false,
-                    detail: format!(
-                        "expected no hits; got {} (rules: {})",
-                        hits.len(),
-                        hits.iter()
-                            .map(|h| h.rule_id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    ),
-                }
-            }
-        }
-        Some(expected) => {
+        Want::Matches(expected) => {
             // Each expected substring must appear inside at least one hit's slice.
             let mut missed = Vec::new();
             for want in expected {
@@ -822,8 +877,9 @@ fn evaluate(case: &Case, eng: &Engine, spec: &ProviderSpec) -> Outcome {
                 }
             }
         }
-        None => {
-            // want == nil — must match nothing from this provider.
+        // `main` drops unreadable cases before this point.
+        Want::Nothing | Want::Unreadable => {
+            // must match nothing from this provider.
             if hits.is_empty() {
                 Outcome {
                     case: case.clone(),
@@ -943,8 +999,9 @@ fn main() -> std::io::Result<()> {
     let mut total_fail = 0usize;
     let mut per_provider: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut failure_details: Vec<(String, String, String)> = Vec::new();
-    let mut skipped_no_cases = 0usize;
+    let mut skipped_no_cases = Vec::new();
     let mut skipped_no_rules = 0usize;
+    let mut skipped_unreadable = Vec::new();
 
     for (provider, path) in test_files {
         // Pick override list first, falling back to the auto-extracted map.
@@ -987,10 +1044,15 @@ fn main() -> std::io::Result<()> {
             Ok(s) => s,
             Err(_) => continue,
         };
-        let cases = parse_provider(&src, spec.name);
+        let mut cases = parse_provider(&src, spec.name);
         if cases.is_empty() {
-            skipped_no_cases += 1;
+            skipped_no_cases.push(provider);
             continue;
+        }
+        let parsed = cases.len();
+        cases.retain(|c| c.want != Want::Unreadable);
+        if cases.len() < parsed {
+            skipped_unreadable.push(format!("{provider} ({})", parsed - cases.len()));
         }
         for c in &cases {
             let outcome = evaluate(c, &engine, &spec);
@@ -1005,9 +1067,16 @@ fn main() -> std::io::Result<()> {
             }
         }
     }
+    eprintln!("(meta) skipped: {skipped_no_rules} providers with no extracted rules");
     eprintln!(
-        "(meta) skipped: {} providers with no extracted rules, {} providers with no parsed cases",
-        skipped_no_rules, skipped_no_cases
+        "(meta) no pattern table in the test files of {}: {}",
+        skipped_no_cases.len(),
+        skipped_no_cases.join(", ")
+    );
+    eprintln!(
+        "(meta) cases whose expected matches could not be read, in {}: {}",
+        skipped_unreadable.len(),
+        skipped_unreadable.join(", ")
     );
 
     // ---- report ------------------------------------------------------------
@@ -1091,6 +1160,90 @@ fn walk_for_tests(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(
         if let Ok(rel) = p.parent().unwrap().strip_prefix(root) {
             let provider = rel.to_string_lossy().replace(['/', '\\'], "_");
             out.push((provider, p.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unresolved_match_is_not_a_negative_case() {
+        let vars = HashMap::new();
+        for src in [
+            "[]detectors.Result{{Raw: secretBytes}}",
+            "[]detectors.Result{{Raw: []byte(secret)}}",
+            "[]detectors.Result{{Raw: []byte{0x41}}}",
+            "[]string{secret}",
+            "[]string{secret, \"known\"}",
+            "[]string{\"known\" + secret}",
+            "map[string]string{secret: \"live\"}",
+            "secrets",
+        ] {
+            assert_eq!(
+                read_want(src.as_bytes(), &mut 0, &vars),
+                Want::Unreadable,
+                "{src}"
+            );
+        }
+        for src in [
+            "nil",
+            "[]string{}",
+            "[]detectors.Result{}",
+            "map[string]struct{}{}",
+        ] {
+            assert_eq!(
+                read_want(src.as_bytes(), &mut 0, &vars),
+                Want::Nothing,
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_pattern_table_past_other_tables() {
+        let src = r#"
+const key = "KEY_1"
+const (
+	host = "example.com"
+)
+
+func TestRedact(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "redaction", input: key, want: "KEY..."},
+	}
+}
+
+func TestPattern(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  WANT
+	}{
+		{name: "match", input: "k=" + key, want: VALUE},
+		{name: "none", input: "k="},
+	}
+}
+"#;
+        for (ty, value) in [
+            ("[]string", "[]string{key}"),
+            ("map[string]struct{}", "map[string]struct{}{key: {}}"),
+            ("map[string]string", r#"map[string]string{key: "live"}"#),
+            (
+                "[]detectors.Result",
+                r#"[]detectors.Result{{Raw: []byte(key), Parts: map[string]string{"host": host}}}"#,
+            ),
+        ] {
+            let cases = parse_provider(&src.replace("WANT", ty).replace("VALUE", value), "p");
+            assert_eq!(cases.len(), 2, "{ty}");
+            assert_eq!(cases[0].input, "k=KEY_1", "{ty}");
+            assert_eq!(cases[0].want, Want::Matches(vec!["KEY_1".into()]), "{ty}");
+            assert_eq!(cases[1].want, Want::Nothing, "{ty}");
         }
     }
 }
